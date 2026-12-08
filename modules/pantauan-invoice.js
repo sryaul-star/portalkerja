@@ -54,7 +54,8 @@ const HD = [
   "SURAT JAMINAN MUTU", "TGL SJM",
   "SRT PEROLEHAN", "TGL SRT PEROLEHAN",
   "COO/COM", "TGL COO/ COM",
-  "JENIS", "NOMOR SPK/KONTRAK"
+  "JENIS", "NOMOR SPK/KONTRAK",
+  "TAGIHAN KE", "NILAI TAGIHAN", "PERSEN", "URAIAN TAGIHAN", "TOTAL TERMIN", "PENGIRIMAN DITAGIH (NO)"
 ];
 
 // Vendor yang pengirimannya difilter sesuai bulan pada nomor invoice. Tambah baris untuk vendor lain.
@@ -68,6 +69,7 @@ let S = { items: [], inv: {} };
 let META = {};
 let userNames = {};
 let cur = null;
+let curT = 1;
 let currentProfile = null;
 let rootEl = null;
 let unsubs = [];
@@ -78,7 +80,7 @@ const timers = {};
 const queue = [];
 let flushing = false;
 
-// Fungsi bantu pemformatan teks, tanggal, dan rupiah
+// Fungsi bantu pemformatan teks, tanggal, rupiah, dan multi-tagihan
 const E = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
 const sk = (id) => id.replace(/[^A-Za-z0-9_.@+-]/g, (c) => "~" + c.charCodeAt(0).toString(16) + "~");
 const v = (x) => (x == null ? "" : String(x).trim());
@@ -86,45 +88,69 @@ const dt = (x) => (typeof x === "number" && x > 0 ? new Date(Math.round((x - 255
 const fd = (i) => (i ? i.split("-").reverse().join("/") : "-");
 const rp = (n) => (typeof n === "number" ? "Rp " + n.toLocaleString("id-ID") : "-");
 const nz = (x) => x || "-";
-const filled = (id) => DOC.filter(([k]) => S.inv[id] && S.inv[id][k + "N"]).length;
+
+const tk = (id, t) => (t > 1 ? id + "#" + t : id);
+const filledK = (k) => DOC.filter(([c]) => S.inv[k] && S.inv[k][c + "N"]).length;
+const tags = (id) => {
+  const a = new Set([1]);
+  Object.keys(S.inv).forEach((k) => {
+    if (k.startsWith(id + "#")) a.add(+k.slice(id.length + 1));
+  });
+  return [...a].filter((n) => n > 0).sort((x, y) => x - y);
+};
+const filled = (id) => Math.max(...tags(id).map((t) => filledK(tk(id, t))));
+const cK = () => (cur ? tk(cur.id, curT) : "");
+const iv0 = (i, t) => S.inv[tk(i.id, t)] || {};
+const num0 = (x) => {
+  const n = parseFloat(String(x || "").replace(/\./g, "").replace(",", "."));
+  return isNaN(n) ? null : n;
+};
+function tagVal(i, t) {
+  const iv = iv0(i, t);
+  let nil = num0(iv.nil);
+  let pct = num0(iv.pct);
+  if (nil == null && pct != null && i.nilai) nil = Math.round((i.nilai * pct) / 100);
+  if (pct == null && nil != null && i.nilai) pct = Math.round((nil / i.nilai) * 10000) / 100;
+  return { nil, pct, ura: v(iv.ura), ttl: v(iv.ttl) };
+}
+
 const rows = (wb, n) => (wb.Sheets[n] ? XLSX.utils.sheet_to_json(wb.Sheets[n], { header: 1, raw: true, defval: "" }) : []);
 
-// Fungsi bantu filter pengiriman per bulan invoice
 const ruleOn = (i) => RULE_BULAN.some((r) => r.vendor.test(i.vendor) && r.peng.test(i.peng));
-
-function invMonth(i) {
-  const iv = S.inv[i.id] || {};
+function invMonth(i, t = curT) {
+  const iv = iv0(i, t);
   let m = 0;
   let y = 0;
-  String(iv.inN || "")
-    .toUpperCase()
-    .split(/[\/\s]+/)
-    .forEach((s) => {
-      const r = ROM.indexOf(s);
-      if (r >= 0 && !m) m = r + 1;
-      if (/^20\d\d$/.test(s)) y = +s;
-    });
+  String(iv.inN || "").toUpperCase().split(/[\/\s]+/).forEach((s) => {
+    const r = ROM.indexOf(s);
+    if (r >= 0 && !m) m = r + 1;
+    if (/^20\d\d$/.test(s)) y = +s;
+  });
   if (!m && iv.inT) m = +iv.inT.slice(5, 7);
   if (m && !y && iv.inT) y = +iv.inT.slice(0, 4);
   return m ? { m, y } : null;
 }
-
-function shipsOf(i) {
+function shipsOf(i, t = curT) {
+  const iv = iv0(i, t);
+  if (Array.isArray(iv.sel)) return i.ship.filter((s) => iv.sel.includes(s.n));
   if (!ruleOn(i)) return i.ship;
-  const mm = invMonth(i);
+  const mm = invMonth(i, t);
   if (!mm) return [];
   return i.ship.filter((s) => {
     const d = s.tbp || s.tsj;
     return d && +d.slice(5, 7) === mm.m && (!mm.y || +d.slice(0, 4) === mm.y);
   });
 }
-
-function fltNote(i) {
+function fltNote(i, t = curT) {
+  if (Array.isArray(iv0(i, t).sel)) return "Pengiriman dipilih manual: " + shipsOf(i, t).length + " dari " + i.ship.length + ".";
   if (!ruleOn(i)) return "";
-  const mm = invMonth(i);
-  return mm
-    ? "Pengiriman difilter sesuai bulan invoice " + ROM[mm.m - 1] + (mm.y ? "/" + mm.y : "") + ": " + shipsOf(i).length + " pengiriman."
-    : "Isi nomor invoice dulu agar pengiriman dan BAST difilter per bulan.";
+  const mm = invMonth(i, t);
+  if (!mm) return "Isi nomor invoice dulu agar pengiriman dan BAST difilter per bulan, atau pilih pengiriman manual.";
+  const n = shipsOf(i, t).length;
+  const tx = "Pengiriman difilter sesuai bulan invoice " + ROM[mm.m - 1] + (mm.y ? "/" + mm.y : "") + ": " + n + " pengiriman.";
+  if (n) return tx;
+  const last = i.ship.map((s) => s.tbp || s.tsj).filter(Boolean).sort().pop();
+  return tx + " Data pengiriman yang tersimpan sampai " + (last ? fd(last) : "-") + ". Kalau seharusnya ada, impor ulang Pantauan Harian terbaru.";
 }
 
 function toast(msg) {
@@ -146,7 +172,6 @@ export function startInvoiceSync(profile, onUpdate) {
   currentProfile = profile;
   onSyncCallback = onUpdate;
 
-  // Muat daftar nama rekan kerja untuk info "Terakhir diubah oleh..."
   getDocs(collection(db, "users")).then((snap) => {
     userNames = {};
     snap.forEach((d) => {
@@ -156,7 +181,6 @@ export function startInvoiceSync(profile, onUpdate) {
     updateWho();
   }).catch(() => {});
 
-  // Pantau data SPK & Kontrak secara real-time
   const unsubItems = onSnapshot(collection(db, "items"), (snap) => {
     const chunks = [];
     snap.forEach((d) => chunks.push(d.data()));
@@ -167,7 +191,6 @@ export function startInvoiceSync(profile, onUpdate) {
     if (onSyncCallback) onSyncCallback();
   }, () => toast("Gagal memuat data SPK/Kontrak dari database."));
 
-  // Pantau data isian invoice secara real-time
   const unsubInv = onSnapshot(collection(db, "invoice"), (snap) => {
     const inv = {};
     META = {};
@@ -194,6 +217,7 @@ export function stopInvoiceSync() {
   S = { items: [], inv: {} };
   META = {};
   cur = null;
+  curT = 1;
   rootEl = null;
 }
 
@@ -211,9 +235,14 @@ function parseExcel(wb) {
   const sh = {};
   const hc = (r) => {
     const a = [];
-    let c = r.findIndex((x) => /^Pengiriman Ke-\s*1$/i.test(v(x)));
-    if (c < 0) return a;
-    for (; c < r.length && /^Pengiriman Ke-\s*\d+$/i.test(v(r[c])); c++) a.push(c);
+    const P = (t) => /^Pengiriman\s+Ke\s*-?\s*\d+$/i.test(t);
+    r.forEach((x, c) => {
+      if (!/^Dokumen Pengiriman/i.test(v(x))) return;
+      let j = c + 1;
+      if (!P(v(r[j])) && /^Pengiriman\s+Ke\s*-?\s*2$/i.test(v(r[j + 1]))) a.push(j++);
+      for (; j < r.length && P(v(r[j])); j++) a.push(j);
+    });
+    if (!a.length) r.forEach((x, c) => { if (P(v(x))) a.push(c); });
     return a;
   };
 
@@ -383,6 +412,90 @@ export function renderInvoiceModule(container, profile) {
   if (cur) showDetail(canEdit);
 }
 
+function claimed(i, t) {
+  const iv = iv0(i, t);
+  if (Array.isArray(iv.sel)) return iv.sel;
+  if (ruleOn(i) && invMonth(i, t)) return shipsOf(i, t).map((s) => s.n);
+  return [];
+}
+
+function renderTabs(canEdit) {
+  if (!rootEl || !cur) return;
+  const el = rootEl.querySelector("#piTabs");
+  if (!el) return;
+  el.innerHTML =
+    tags(cur.id).map((n) => `<button class="pi-btn tb${n === curT ? " on" : ""}" data-t="${n}">Tagihan ${n}</button>`).join("") +
+    (canEdit ? '<button class="pi-btn tb" id="bAdd">+ Tambah tagihan</button>' : "");
+}
+
+function renderShips(canEdit) {
+  if (!rootEl || !cur) return;
+  const el = rootEl.querySelector("#piShips");
+  if (!el) return;
+  const i = cur;
+  const iv = iv0(i, curT);
+  const on = new Set(shipsOf(i, curT).map((s) => s.n));
+  const d = canEdit ? "" : "disabled";
+  const taken = {};
+  tags(i.id).filter((t) => t !== curT).forEach((t) => claimed(i, t).forEach((n) => { (taken[n] = taken[n] || []).push(t); }));
+
+  el.innerHTML = i.ship.length
+    ? `<div class="pi-btns" style="margin-bottom:6px">
+        <button class="pi-btn" data-a="all" ${d}>Pilih semua</button>
+        <button class="pi-btn" data-a="none" ${d}>Kosongkan</button>
+        ${Array.isArray(iv.sel) ? `<button class="pi-btn" data-a="auto" ${d}>Kembali ke otomatis</button>` : ""}
+      </div>
+      <div class="sl">
+        ${i.ship.map((s) => `<label><input type="checkbox" data-sh="${s.n}" ${on.has(s.n) ? "checked" : ""} ${d}> Pengiriman ${s.n} · BAST ${E(s.nbp || "-")} · ${s.tbp ? fd(s.tbp).slice(0, 5) : "-"}${taken[s.n] ? ` <em class="wn">sudah di Tagihan ${taken[s.n].join(", ")}</em>` : ""}</label>`).join("")}
+      </div>`
+    : '<p class="muted">Belum ada data pengiriman.</p>';
+}
+
+function renderForm(canEdit) {
+  if (!rootEl || !cur) return;
+  const tf = rootEl.querySelector("#piTf");
+  if (!tf) return;
+  const i = cur;
+  const iv = iv0(i, curT);
+  const d = canEdit ? "" : "disabled";
+  const tv = tagVal(i, curT);
+
+  tf.innerHTML = `
+    <table class="pi-fm">
+      ${DOC.map(([k, l]) => `
+        <tr>
+          <td>${l}</td>
+          <td><input data-f="${k}N" placeholder="Nomor" value="${E(iv[k + "N"])}" ${d}></td>
+          <td><input type="date" data-f="${k}T" value="${E(iv[k + "T"])}" ${d}></td>
+        </tr>`).join("")}
+    </table>
+    <h3 style="margin:14px 0 6px;font-size:14px">Nilai dan uraian tagihan</h3>
+    <table class="pi-fm">
+      <tr>
+        <td>Nilai tagihan (Rp)</td>
+        <td><input data-f="nil" inputmode="decimal" placeholder="${tv.nil != null && !iv.nil ? rp(tv.nil) : "mis. 50000000"}" value="${E(iv.nil)}" ${d}></td>
+        <td><input data-f="pct" inputmode="decimal" placeholder="${tv.pct != null && !iv.pct ? tv.pct + "%" : "% dari nilai kontrak"}" value="${E(iv.pct)}" ${d}></td>
+      </tr>
+      <tr>
+        <td>Uraian tagihan</td>
+        <td colspan="2"><input data-f="ura" placeholder="mis. Pembayaran termin 1 (30%)" value="${E(iv.ura)}" ${d}></td>
+      </tr>
+      <tr>
+        <td>Termin</td>
+        <td>ke-${curT}</td>
+        <td><input data-f="ttl" inputmode="numeric" placeholder="dari total termin" value="${E(iv.ttl)}" ${d}></td>
+      </tr>
+    </table>
+    <h3 style="margin:14px 0 6px;font-size:14px">Pengiriman yang ditagihkan</h3>
+    <div id="piShips"></div>
+    <small id="piWho" class="muted" style="display:block;margin-top:6px"></small>
+    <small id="piFlt" style="display:block;color:var(--warn);margin-top:4px"></small>
+  `;
+  renderShips(canEdit);
+  updateCount();
+  updateWho();
+}
+
 function bindEvents(isAdmin, canEdit) {
   const $ = (s) => rootEl.querySelector(s);
 
@@ -402,6 +515,7 @@ function bindEvents(isAdmin, canEdit) {
         if (!it.length) throw new Error("Kosong");
         await saveItemsToDB(it);
         cur = null;
+        curT = 1;
         $("#piDet").hidden = true;
         toast(it.length + " SPK/Kontrak berhasil dimuat dan dibagikan ke tim!");
       } catch (err) {
@@ -411,21 +525,28 @@ function bindEvents(isAdmin, canEdit) {
     };
   }
 
-  // Tombol Backup Excel yang langsung mengunduh file .xlsx di browser
   $("#bBak").onclick = () => {
     if (!window.XLSX || !S.items.length) return toast("Belum ada data untuk dicadangkan.");
     const aoa = [
       HD,
-      ...S.items.map((i) => {
-        const iv = S.inv[i.id] || {};
-        return [
-          Number(i.no) || i.no,
-          i.peng,
-          ...DOC.flatMap(([k]) => [iv[k + "N"] || "", iv[k + "T"] ? new Date(iv[k + "T"] + "T00:00:00Z") : ""]),
-          i.jenis,
-          i.kontrak
-        ];
-      })
+      ...S.items.flatMap((i) =>
+        tags(i.id).map((t) => {
+          const iv = iv0(i, t);
+          return [
+            Number(i.no) || i.no,
+            i.peng,
+            ...DOC.flatMap(([k]) => [iv[k + "N"] || "", iv[k + "T"] ? new Date(iv[k + "T"] + "T00:00:00Z") : ""]),
+            i.jenis,
+            i.kontrak,
+            t,
+            iv.nil || "",
+            iv.pct || "",
+            iv.ura || "",
+            iv.ttl || "",
+            Array.isArray(iv.sel) ? (iv.sel.length ? iv.sel.join(",") : "-") : ""
+          ];
+        })
+      )
     ];
     const ws = XLSX.utils.aoa_to_sheet(aoa, { cellDates: true });
     for (let r = 1; r < aoa.length; r++) {
@@ -450,20 +571,27 @@ function bindEvents(isAdmin, canEdit) {
         const r = rows(XLSX.read(await f.arrayBuffer(), { type: "array" }), "INPUT DATA INVOICE");
         let n = 0;
         r.slice(1).forEach((x) => {
-          const id = v(x[14]) + "|" + v(x[15]);
-          if (id === "|") return;
+          const base = v(x[14]) + "|" + v(x[15]);
+          if (base === "|") return;
+          const t = parseInt(v(x[16])) || 1;
+          const id = tk(base, t);
           const o = {};
           DOC.forEach(([k], j) => {
             const a = x[2 + 2 * j];
             const b = x[3 + 2 * j];
             if (v(a)) o[k + "N"] = v(a);
-            const t = typeof b === "number"
+            const tgl = typeof b === "number"
               ? dt(b)
               : /^\d{2}\/\d{2}\/\d{4}$/.test(v(b))
               ? v(b).split("/").reverse().join("-")
               : "";
-            if (t) o[k + "T"] = t;
+            if (tgl) o[k + "T"] = tgl;
           });
+          if (v(x[17])) o.nil = v(x[17]);
+          if (v(x[18])) o.pct = v(x[18]);
+          if (v(x[19])) o.ura = v(x[19]);
+          if (v(x[20])) o.ttl = v(x[20]);
+          if (v(x[21])) o.sel = v(x[21]) === "-" ? [] : v(x[21]).split(",").map(Number).filter(Boolean);
           if (Object.keys(o).length) {
             S.inv[id] = o;
             n++;
@@ -480,7 +608,6 @@ function bindEvents(isAdmin, canEdit) {
     };
   }
 
-  // Pencarian cepat SPK/Kontrak
   const find = (q) => {
     const t = q.toLowerCase().split(/\s+/).filter(Boolean);
     return S.items
@@ -490,6 +617,7 @@ function bindEvents(isAdmin, canEdit) {
 
   const pick = (item) => {
     cur = item;
+    curT = 1;
     $("#piRes").innerHTML = "";
     $("#piQ").value = item.kontrak;
     showDetail(canEdit);
@@ -523,18 +651,63 @@ function bindEvents(isAdmin, canEdit) {
     }
   };
 
-  $("#piDet").oninput = (e) => {
-    const f = e.target.dataset.f;
-    if (!f || !cur || !canEdit) return;
-    (S.inv[cur.id] = S.inv[cur.id] || {})[f] = e.target.value;
-    queueInvoiceSave(cur.id);
+  const setSel = (a) => {
+    if (!cur || !canEdit) return;
+    const k = cK();
+    S.inv[k] = S.inv[k] || {};
+    if (a === null) delete S.inv[k].sel;
+    else S.inv[k].sel = a;
+    queueInvoiceSave(k);
+    renderShips(canEdit);
     updateCount();
     refreshUI();
   };
 
+  $("#piDet").oninput = (e) => {
+    const f = e.target.dataset.f;
+    if (!f || !cur || !canEdit) return;
+    const k = cK();
+    (S.inv[k] = S.inv[k] || {})[f] = e.target.value;
+    queueInvoiceSave(k);
+    if ((f === "inN" || f === "inT") && !Array.isArray(S.inv[k].sel)) renderShips(canEdit);
+    updateCount();
+    refreshUI();
+  };
+
+  $("#piDet").onchange = (e) => {
+    const t = e.target;
+    if (t.dataset.sh == null || !cur || !canEdit) return;
+    const set = new Set(shipsOf(cur, curT).map((s) => s.n));
+    const n = +t.dataset.sh;
+    if (t.checked) set.add(n);
+    else set.delete(n);
+    setSel([...set].sort((a, b) => a - b));
+  };
+
   $("#piDet").onclick = (e) => {
-    if (e.target.id === "bCs") showPreview(buildChecksheet(cur));
-    if (e.target.id === "bCl") showPreview(buildChecklist(cur));
+    const b = e.target.closest("button");
+    if (!b) return;
+    if (b.id === "bCs") showPreview(buildChecksheet(cur));
+    if (b.id === "bCl") showPreview(buildChecklist(cur));
+    if (b.dataset.t) {
+      curT = +b.dataset.t;
+      renderTabs(canEdit);
+      renderForm(canEdit);
+    }
+    if (b.id === "bAdd" && canEdit) {
+      const n = Math.max(...tags(cur.id)) + 1;
+      const k = tk(cur.id, n);
+      S.inv[k] = {};
+      queueInvoiceSave(k);
+      curT = n;
+      renderTabs(canEdit);
+      renderForm(canEdit);
+      refreshUI();
+    }
+    if (b.dataset.a && canEdit) {
+      const a = b.dataset.a;
+      setSel(a === "all" ? cur.ship.map((s) => s.n) : a === "none" ? [] : null);
+    }
   };
 }
 
@@ -555,24 +728,19 @@ function refreshUI() {
   emptyEl.hidden = s.total > 0;
 }
 
-function updateFilterNote() {
-  if (!rootEl || !cur) return;
-  const el = rootEl.querySelector("#piFlt");
-  if (el) el.textContent = fltNote(cur);
-}
-
 function updateCount() {
   if (!rootEl || !cur) return;
   const el = rootEl.querySelector("#piCnt");
-  if (el) el.textContent = filled(cur.id) + " dari 6 dokumen terisi";
-  updateFilterNote();
+  if (el) el.textContent = filledK(cK()) + " dari 6 dokumen terisi";
+  const fltEl = rootEl.querySelector("#piFlt");
+  if (fltEl) fltEl.textContent = fltNote(cur);
 }
 
 function updateWho() {
   if (!rootEl || !cur) return;
   const el = rootEl.querySelector("#piWho");
   if (!el) return;
-  const m = META[cur.id];
+  const m = META[cK()];
   if (!m || !m.at) {
     el.textContent = "";
     return;
@@ -588,21 +756,28 @@ function syncDetailInputs() {
   if (!rootEl || !cur) return;
   const det = rootEl.querySelector("#piDet");
   if (!det || det.hidden) return;
-  const iv = S.inv[cur.id] || {};
-  det.querySelectorAll("[data-f]").forEach((inp) => {
-    if (inp !== document.activeElement) {
-      inp.value = iv[inp.dataset.f] || "";
-    }
-  });
-  updateCount();
-  updateWho();
+  const canEdit = currentProfile && (currentProfile.role === "admin" || currentProfile.role === "editor");
+  renderTabs(canEdit);
+  const tf = rootEl.querySelector("#piTf");
+  if (tf && !tf.contains(document.activeElement)) {
+    renderForm(canEdit);
+  } else {
+    const iv = S.inv[cK()] || {};
+    det.querySelectorAll("[data-f]").forEach((inp) => {
+      if (inp !== document.activeElement) {
+        inp.value = iv[inp.dataset.f] || "";
+      }
+    });
+    renderShips(canEdit);
+    updateCount();
+    updateWho();
+  }
 }
 
 function showDetail(canEdit) {
   const det = rootEl.querySelector("#piDet");
   const prev = rootEl.querySelector("#prev");
   const i = cur;
-  const iv = S.inv[i.id] || {};
   det.hidden = false;
   prev.hidden = true;
 
@@ -623,29 +798,21 @@ function showDetail(canEdit) {
       <div><small class="muted">MPPL</small><div>${fd(i.mppl)}</div></div>
       <div><small class="muted">Pengiriman</small><div>${i.ship.length}</div></div>
     </div>
-    <h3 style="margin:14px 0 6px;font-size:14px">Isian invoice</h3>
-    <table class="pi-fm">
-      ${DOC.map(([k, l]) => `
-        <tr>
-          <td>${l}</td>
-          <td><input data-f="${k}N" placeholder="Nomor" value="${E(iv[k + "N"])}" ${canEdit ? "" : "disabled"}></td>
-          <td><input type="date" data-f="${k}T" value="${E(iv[k + "T"])}" ${canEdit ? "" : "disabled"}></td>
-        </tr>`).join("")}
-    </table>
-    <small id="piWho" class="muted" style="display:block;margin-top:6px"></small>
-    <small id="piFlt" style="display:block;color:var(--warn);margin-top:4px"></small>
+    <h3 style="margin:14px 0 6px;font-size:14px">Tagihan</h3>
+    <div id="piTabs" class="pi-btns"></div>
+    <div id="piTf" style="margin-top:8px"></div>
     <div class="pi-btns" style="margin-top:12px">
       <button class="pi-btn pi-pr" id="bCs">Cetak Checksheet</button>
       <button class="pi-btn pi-pr" id="bCl">Cetak Checklist</button>
     </div>
   `;
-  updateCount();
-  updateWho();
+  renderTabs(canEdit);
+  renderForm(canEdit);
 }
 
 function showPreview(html) {
   const p = rootEl.querySelector("#prev");
-  const note = cur ? fltNote(cur) : "";
+  const note = cur ? "Tagihan ke-" + curT + ". " + fltNote(cur) : "";
   p.hidden = false;
   p.innerHTML = `
     <div class="bar">
@@ -660,9 +827,24 @@ function showPreview(html) {
   p.scrollIntoView({ behavior: "smooth" });
 }
 
-// 5. Pembuat lembar cetak Checksheet & Checklist (identik dengan format kerja Anda)
+function tagRows(tv) {
+  const a = (tv.nil != null || tv.ttl || curT > 1)
+    ? `<tr><td>Nilai tagihan</td><td>: ${tv.nil != null ? rp(tv.nil) + (tv.pct != null ? " (" + tv.pct + "%)" : "") : "-"}</td><td>Termin</td><td>: ke-${curT}${tv.ttl ? " dari " + E(tv.ttl) : ""}</td></tr>`
+    : "";
+  return a + (tv.ura ? `<tr><td>Uraian tagihan</td><td colspan="3">: ${E(tv.ura)}</td></tr>` : "");
+}
+
+function tagRows2(tv) {
+  const a = (tv.nil != null || tv.ttl || curT > 1)
+    ? `<tr><td>Nilai tagihan</td><td>: ${tv.nil != null ? rp(tv.nil) + (tv.pct != null ? " (" + tv.pct + "%)" : "") : "-"}</td></tr><tr><td>Termin</td><td>: ke-${curT}${tv.ttl ? " dari " + E(tv.ttl) : ""}</td></tr>`
+    : "";
+  return a + (tv.ura ? `<tr><td>Uraian tagihan</td><td>: ${E(tv.ura)}</td></tr>` : "");
+}
+
+// 5. Pembuat lembar cetak Checksheet & Checklist
 function buildChecksheet(i) {
-  const iv = S.inv[i.id] || {};
+  const iv = iv0(i, curT);
+  const tv = tagVal(i, curT);
   const k = i.jenis === "KONTRAK";
   const R = (a, b, c, d, e) => `<tr><td class="c">${a}</td><td><b>${b}</b></td><td>${c}</td><td>${d}</td><td class="c">${e}</td></tr>`;
   const n = [];
@@ -690,6 +872,7 @@ function buildChecksheet(i) {
       <tr><td>Nomor ${k ? "kontrak" : "SPK"}</td><td>: ${E(i.kontrak)}</td><td>PPN</td><td>: ${i.ppn === "TDP" ? "Tidak Dipungut" : i.ppn ? "Dipungut" : "-"}</td></tr>
       <tr><td>Tanggal</td><td>: ${fd(i.tK)}</td><td>RKIP</td><td>: ${nz(i.rkip)}</td></tr>
       <tr><td>Nilai (Netto)</td><td>: ${rp(i.nilai)}</td><td>Unit</td><td>: Logistik</td></tr>
+      ${tagRows(tv)}
     </table>
     <table class="sheet">
       <tr><th>NO</th><th>KEGIATAN</th><th>DOKUMEN</th><th>NOMOR</th><th>TANGGAL</th></tr>
@@ -708,7 +891,8 @@ function buildChecklist(i) {
   const num = (s) => (String(s.nbp || "").match(/^\d{1,2}/) || ["-"])[0];
   const tg = (s) => (s.tbp ? s.tbp.slice(8, 10) + "/" + s.tbp.slice(5, 7) : "");
   const A = k ? L1.filter((l) => l !== "Form PG.751") : L1;
-  const mm = ruleOn(i) ? invMonth(i) : null;
+  const tv = tagVal(i, curT);
+  const mm = ruleOn(i) && !Array.isArray(iv0(i, curT).sel) ? invMonth(i) : null;
   const per = mm ? `<tr><td>Periode</td><td>: ${ROM[mm.m - 1]}${mm.y ? "/" + mm.y : ""}</td></tr>` : "";
   const sec = (n, u, L, B) =>
     L.map((l, x) => `<tr${x ? "" : ' class="sep"'}>${x ? "" : `<td class="c sc" rowspan=${L.length}>${n}</td><td class="sc" rowspan=${L.length}>${u}</td>`}<td class="c">${x + 1}</td><td>${l}</td>${B}</tr>`).join("");
@@ -739,7 +923,7 @@ function buildChecklist(i) {
       <tr><td>Rekanan</td><td>: ${E(i.vendor)}</td></tr>
       <tr><td>Pengadaan</td><td>: ${E(i.peng)}</td></tr>
       <tr><td>Nilai</td><td>: ${rp(i.nilai)}</td></tr>
-      ${per}
+      ${per}${tagRows2(tv)}
     </table>
     ${tb.join("")}
   `;
